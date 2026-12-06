@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CMD="${1:-}"
+
+case "$CMD" in
+  reboot)
+    exec /usr/bin/systemctl reboot
+    ;;
+  shutdown)
+    exec /usr/bin/systemctl poweroff
+    ;;
+  hostname)
+    NEW_HOST="${2:-}"
+    if [[ ! "$NEW_HOST" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]; then
+      echo "Invalid hostname" >&2
+      exit 1
+    fi
+    /usr/bin/hostnamectl set-hostname "$NEW_HOST"
+    ;;
+  timezone)
+    TZ_VAL="${2:-}"
+    if [[ ! "$TZ_VAL" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}$ ]]; then
+      echo "Invalid timezone" >&2
+      exit 1
+    fi
+    /usr/bin/timedatectl set-timezone "$TZ_VAL"
+    ;;
+  governor)
+    GOV="${2:-}"
+    case "$GOV" in
+      ondemand|performance|powersave|schedutil|conservative)
+        for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+          [[ -w "$f" ]] && echo "$GOV" > "$f"
+        done
+        ;;
+      *)
+        echo "Invalid CPU governor" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  service)
+    ACTION="${2:-}"
+    UNIT="${3:-}"
+    case "$ACTION" in
+      start|stop|restart|enable|disable) ;;
+      *) echo "Invalid service action" >&2; exit 1 ;;
+    esac
+    case "$UNIT" in
+      ssh.service|docker.service|tailscaled.service|bluetooth.service|lightdm.service|cups.service|cron.service) ;;
+      *) echo "Unit not allowlisted" >&2; exit 1 ;;
+    esac
+    /usr/bin/systemctl "$ACTION" "$UNIT"
+    ;;
+  rfkill)
+    STATE="${2:-}"
+    RADIO="${3:-}"
+    case "$STATE" in
+      block|unblock) ;;
+      *) echo "Invalid rfkill state" >&2; exit 1 ;;
+    esac
+    case "$RADIO" in
+      wifi|bluetooth) ;;
+      *) echo "Invalid radio" >&2; exit 1 ;;
+    esac
+    /usr/sbin/rfkill "$STATE" "$RADIO"
+    ;;
+  apt-update)
+    /usr/bin/apt-get update -qq
+    ;;
+  apt-upgrade)
+    export DEBIAN_FRONTEND=noninteractive
+    export NEEDRESTART_MODE=a
+    /usr/bin/apt-get update
+    /usr/bin/apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
+    ;;
+  *)
+    echo "Unknown command: $CMD" >&2
+    exit 1
+    ;;
+esac

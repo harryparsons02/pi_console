@@ -1,0 +1,617 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pi Console — Home Server</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2310b981'/%3E%3Cpath d='M9 12h14v8H9z' fill='none' stroke='%23042f2e' stroke-width='2.2'/%3E%3Ccircle cx='13' cy='16' r='1.5' fill='%23042f2e'/%3E%3Cpath d='M17 16h4' stroke='%23042f2e' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="static/vendor/xterm.css" />
+  <link rel="stylesheet" href="static/styles.css?v=9" />
+</head>
+<body>
+  <!-- Auth / Setup Screen -->
+  <div id="auth-view" class="auth-overlay hidden">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-logo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="2" y="4" width="20" height="16" rx="3" />
+            <path d="M6 10l3 2-3 2M12 14h6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
+        <div>
+          <h1>Pi Console</h1>
+          <p id="auth-subtitle">Raspberry Pi 5 Home Server</p>
+        </div>
+      </div>
+
+      <form id="auth-form" class="auth-form">
+        <div class="form-group">
+          <label for="auth-username">Username</label>
+          <input id="auth-username" type="text" value="pi" autocomplete="username" required />
+        </div>
+        <div class="form-group">
+          <label for="auth-password">Password</label>
+          <input id="auth-password" type="password" placeholder="Enter password" autocomplete="current-password" required />
+        </div>
+        <div id="auth-confirm-group" class="form-group hidden">
+          <label for="auth-password-confirm">Confirm Password</label>
+          <input id="auth-password-confirm" type="password" placeholder="Repeat password (min 6 chars)" autocomplete="new-password" />
+        </div>
+        <div id="auth-remember-row" class="form-check">
+          <input id="auth-remember" type="checkbox" checked />
+          <label for="auth-remember">Keep me signed in on this device (30 days)</label>
+        </div>
+        <div id="auth-error" class="form-error hidden"></div>
+        <button id="auth-submit" type="submit" class="btn btn-primary btn-full">Sign In</button>
+      </form>
+      <p id="auth-hint" class="auth-hint hidden">First-time setup: choose a password to protect your Raspberry Pi console.</p>
+    </div>
+  </div>
+
+  <!-- Main Console App -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <div class="brand-logo sm">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="2" y="4" width="20" height="16" rx="3" />
+            <path d="M6 10l3 2-3 2M12 14h6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-name">Pi Console</div>
+          <div class="brand-host" id="sidebar-hostname">raspberrypi</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-tab="overview">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span>Overview</span>
+        </button>
+        <button class="nav-item" data-tab="docker">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+          <span>Containers</span>
+          <span class="nav-badge" id="nav-docker-badge">0</span>
+        </button>
+        <button class="nav-item" data-tab="files">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <span>File Browser</span>
+        </button>
+        <button class="nav-item" data-tab="terminal">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          <span>Terminal</span>
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>Pi Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="live-status">
+          <span class="pulse-dot" id="sse-dot"></span>
+          <span id="sse-label">Live Telemetry</span>
+        </div>
+        <div class="sidebar-meta" id="sidebar-model">Raspberry Pi 5</div>
+        <div class="sidebar-actions">
+          <button id="theme-toggle" class="icon-btn" title="Toggle Dark/Light Theme">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+          </button>
+          <button id="logout-btn" class="icon-btn" title="Sign Out">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Content Area -->
+    <div class="main-wrap">
+      <!-- Top Header -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="mobile-menu-btn" class="icon-btn mobile-only" aria-label="Menu">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+          </button>
+          <div>
+            <h2 id="page-title">Overview</h2>
+            <div class="topbar-sub" id="topbar-uptime">Uptime: --</div>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <div class="pill-metric" title="CPU Temperature">
+            <span class="dot-temp" id="hdr-temp-dot"></span>
+            <span id="hdr-temp">--°C</span>
+          </div>
+          <div class="pill-metric hide-sm" title="Active Cooler Fan">
+            <span id="hdr-fan">-- RPM</span>
+          </div>
+          <button class="btn btn-amber btn-sm" id="btn-reboot-pi" title="Reboot Raspberry Pi">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            <span>Reboot Pi</span>
+          </button>
+          <button class="btn btn-danger btn-sm" id="btn-shutdown-pi" title="Shutdown Raspberry Pi">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+            <span>Shutdown</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- TAB 1: OVERVIEW -->
+        <section id="tab-overview" class="tab-panel active">
+          <!-- Quick Services Launch Dock -->
+          <div class="section-header">
+            <h3>Home Server Apps</h3>
+            <span class="muted small">One-click access to your running services</span>
+          </div>
+          <div id="services-dock" class="services-dock"></div>
+
+          <!-- Primary Telemetry Cards -->
+          <div class="section-header">
+            <h3>Live Telemetry</h3>
+            <span class="muted small" id="telemetry-clock-info">--</span>
+          </div>
+          <div class="telemetry-grid">
+            <!-- CPU Card -->
+            <div class="card metric-card">
+              <div class="metric-top">
+                <div>
+                  <div class="metric-label">CPU Utilization</div>
+                  <div class="metric-big" id="val-cpu">--%</div>
+                  <div class="metric-sub" id="sub-cpu">Load: --</div>
+                </div>
+                <svg class="radial-gauge" viewBox="0 0 80 80">
+                  <circle class="gauge-bg" cx="40" cy="40" r="32" />
+                  <circle class="gauge-fill cpu" id="gauge-cpu" cx="40" cy="40" r="32" />
+                </svg>
+              </div>
+              <div id="cpu-cores" class="core-bars"></div>
+              <div class="sparkline-wrap"><svg id="spark-cpu" class="sparkline" viewBox="0 0 240 48" preserveAspectRatio="none"></svg></div>
+            </div>
+
+            <!-- RAM Card -->
+            <div class="card metric-card">
+              <div class="metric-top">
+                <div>
+                  <div class="metric-label">Memory (RAM)</div>
+                  <div class="metric-big" id="val-ram">--%</div>
+                  <div class="metric-sub" id="sub-ram">-- / -- GB</div>
+                </div>
+                <svg class="radial-gauge" viewBox="0 0 80 80">
+                  <circle class="gauge-bg" cx="40" cy="40" r="32" />
+                  <circle class="gauge-fill ram" id="gauge-ram" cx="40" cy="40" r="32" />
+                </svg>
+              </div>
+              <div class="mini-kv-grid">
+                <div><span class="muted">Available</span><strong id="val-ram-avail">--</strong></div>
+                <div><span class="muted">Cached</span><strong id="val-ram-cached">--</strong></div>
+                <div><span class="muted">Swap (zram)</span><strong id="val-swap">--</strong></div>
+              </div>
+              <div class="sparkline-wrap"><svg id="spark-ram" class="sparkline" viewBox="0 0 240 48" preserveAspectRatio="none"></svg></div>
+            </div>
+
+            <!-- Thermal & Power Card -->
+            <div class="card metric-card">
+              <div class="metric-top">
+                <div>
+                  <div class="metric-label">Thermal &amp; Power</div>
+                  <div class="metric-big" id="val-temp">--°C</div>
+                  <div class="metric-sub" id="sub-temp">Fan: -- RPM • -- W</div>
+                </div>
+                <svg class="radial-gauge" viewBox="0 0 80 80">
+                  <circle class="gauge-bg" cx="40" cy="40" r="32" />
+                  <circle class="gauge-fill temp" id="gauge-temp" cx="40" cy="40" r="32" />
+                </svg>
+              </div>
+              <div class="mini-kv-grid">
+                <div><span class="muted">SoC Power</span><strong id="val-watts">-- W</strong></div>
+                <div><span class="muted">5V Supply</span><strong id="val-ext5v">-- V</strong></div>
+                <div><span class="muted">Power Health</span><strong id="val-throttle">--</strong></div>
+              </div>
+              <div class="sparkline-wrap"><svg id="spark-temp" class="sparkline" viewBox="0 0 240 48" preserveAspectRatio="none"></svg></div>
+            </div>
+
+            <!-- Network & Connectivity Card -->
+            <div class="card metric-card">
+              <div class="metric-top">
+                <div>
+                  <div class="metric-label">Network &amp; Link</div>
+                  <div class="net-conn-head">
+                    <span class="badge badge-ok" id="val-net-type">--</span>
+                    <span class="badge badge-muted" id="val-net-speed">--</span>
+                  </div>
+                  <div class="metric-sub" id="sub-net-util">Utilization: --%</div>
+                </div>
+                <div class="net-speed-stack">
+                  <div class="net-pill rx"><span>↓</span><strong id="val-net-rx">--</strong></div>
+                  <div class="net-pill tx"><span>↑</span><strong id="val-net-tx">--</strong></div>
+                </div>
+              </div>
+              <div class="net-util-bar-wrap">
+                <div class="progress-track" style="height:6px"><div class="progress-fill" id="bar-net-util" style="width:0%"></div></div>
+                <div class="net-totals-row">
+                  <span class="muted" id="val-net-link-flags">Eth / Wi-Fi</span>
+                  <span class="muted" id="val-net-totals">Total: ↓ -- / ↑ --</span>
+                </div>
+              </div>
+              <div id="net-ifaces" class="iface-list"></div>
+              <div class="sparkline-wrap"><svg id="spark-net" class="sparkline" viewBox="0 0 240 48" preserveAspectRatio="none"></svg></div>
+            </div>
+          </div>
+
+          <!-- Storage Section (SSD & SD Card) -->
+          <div class="section-header">
+            <h3>Storage (SSD &amp; SD Card)</h3>
+            <span class="muted small" id="disk-io-info">Disk I/O: --</span>
+          </div>
+          <div id="storage-grid" class="storage-grid"></div>
+
+          <!-- Connected Plugged-In Devices -->
+          <div class="section-header">
+            <h3>Connected Devices</h3>
+            <span class="muted small" id="devices-count-label">Scanning USB &amp; peripherals...</span>
+          </div>
+          <div id="devices-grid" class="devices-grid"></div>
+
+          <!-- Quick Docker Summary + Host Info -->
+          <div class="overview-bottom-grid">
+            <div class="card">
+              <div class="card-head">
+                <h3>Docker Containers</h3>
+                <button class="btn btn-ghost btn-sm" id="goto-docker-btn">Manage All →</button>
+              </div>
+              <div id="overview-docker-list" class="mini-container-list"></div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <h3>System Profile</h3>
+                <button class="btn btn-ghost btn-sm" id="goto-settings-btn">Pi Settings →</button>
+              </div>
+              <div id="system-profile-list" class="profile-kv-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: DOCKER CONTAINERS -->
+        <section id="tab-docker" class="tab-panel">
+          <div class="toolbar">
+            <div class="summary-chips" id="docker-summary-chips"></div>
+            <div class="toolbar-actions">
+              <input id="docker-search" type="search" class="input input-sm" placeholder="Filter containers..." />
+              <button id="btn-check-updates" class="btn btn-secondary btn-sm">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                <span>Check Latest Versions</span>
+              </button>
+            </div>
+          </div>
+          <div class="card table-card">
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Container</th>
+                    <th>Health &amp; Uptime</th>
+                    <th>CPU / RAM</th>
+                    <th>Current vs Latest Version</th>
+                    <th class="text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="docker-tbody">
+                  <tr><td colspan="5" class="empty-cell">Loading containers...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div class="muted small" id="docker-last-check" style="margin-top: 10px;"></div>
+        </section>
+
+        <!-- TAB 3: VIRTUAL FILE BROWSER -->
+        <section id="tab-files" class="tab-panel">
+          <div class="files-layout">
+            <div class="card files-sidebar">
+              <div class="files-side-title">Locations</div>
+              <div id="files-bookmarks" class="bookmark-list"></div>
+            </div>
+
+            <div class="card files-main" id="files-dropzone">
+              <div class="files-toolbar">
+                <div class="files-path-row">
+                  <button id="files-up-btn" class="icon-btn" title="Parent Directory">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg>
+                  </button>
+                  <div id="files-breadcrumbs" class="breadcrumbs"></div>
+                  <form id="files-jump-form" class="path-jump-form">
+                    <input id="files-path-input" type="text" class="input input-xs" placeholder="/path/to/dir" />
+                  </form>
+                </div>
+                <div class="files-action-row">
+                  <input id="files-filter" type="search" class="input input-xs" placeholder="Filter..." />
+                  <label class="toggle-chip">
+                    <input id="files-hidden-toggle" type="checkbox" />
+                    <span>Hidden</span>
+                  </label>
+                  <button id="files-new-folder-btn" class="btn btn-secondary btn-xs">+ Folder</button>
+                  <button id="files-new-file-btn" class="btn btn-secondary btn-xs">+ File</button>
+                  <button id="files-open-term-btn" class="btn btn-secondary btn-xs" title="Open interactive shell in this folder">&gt;_ Terminal Here</button>
+                  <label class="btn btn-primary btn-xs file-upload-btn">
+                    <span>Upload</span>
+                    <input id="files-upload-input" type="file" multiple hidden />
+                  </label>
+                  <button id="files-refresh-btn" class="icon-btn" title="Refresh">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                  </button>
+                </div>
+                <div id="files-upload-progress" class="upload-progress hidden">
+                  <div class="upload-progress-meta">
+                    <span id="files-upload-label">Uploading...</span>
+                    <span id="files-upload-pct">0%</span>
+                  </div>
+                  <div class="progress-track"><div id="files-upload-bar" class="progress-fill" style="width:0%"></div></div>
+                </div>
+              </div>
+
+              <div id="files-drop-overlay" class="drop-overlay hidden">
+                <div class="drop-overlay-box">
+                  <div class="drop-overlay-icon">📥</div>
+                  <div class="drop-overlay-title">Drop files or folders to upload</div>
+                  <div class="drop-overlay-sub" id="files-drop-target-label">/home/pi</div>
+                </div>
+              </div>
+
+              <div class="table-scroll">
+                <table class="data-table files-table">
+                  <thead>
+                    <tr>
+                      <th>Name</th>
+                      <th>Size</th>
+                      <th class="hide-sm">Modified</th>
+                      <th class="hide-md">Permissions</th>
+                      <th class="text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="files-tbody">
+                    <tr><td colspan="5" class="empty-cell">Loading filesystem...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="files-statusbar">
+                <span id="files-status-count">0 items</span>
+                <span class="muted">Drag files/folders from your PC to upload • Drag rows onto folders or bookmarks to move</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: INTERACTIVE TERMINAL -->
+        <section id="tab-terminal" class="tab-panel">
+          <div class="card terminal-card">
+            <div class="terminal-toolbar">
+              <div class="terminal-status-left">
+                <span class="status-dot warn" id="term-status-dot"></span>
+                <strong id="term-status-text">Disconnected</strong>
+                <span class="muted small mono-cell" id="term-cwd-label">/home/pi</span>
+              </div>
+              <div class="terminal-toolbar-actions">
+                <button id="term-font-dec" class="btn btn-ghost btn-xs" title="Decrease font size">A-</button>
+                <button id="term-font-inc" class="btn btn-ghost btn-xs" title="Increase font size">A+</button>
+                <button id="term-home-btn" class="btn btn-secondary btn-xs" title="Open fresh shell in /home/pi">~ Home</button>
+                <button id="term-clear-btn" class="btn btn-secondary btn-xs">Clear</button>
+                <button id="term-reconnect-btn" class="btn btn-primary btn-xs">New Shell / Reconnect</button>
+              </div>
+            </div>
+            <div id="terminal-viewport" class="terminal-viewport"></div>
+          </div>
+        </section>
+
+        <!-- TAB 5: PI SETTINGS -->
+        <section id="tab-settings" class="tab-panel">
+          <div class="settings-grid">
+            <!-- Identity & Locale -->
+            <div class="card settings-card">
+              <h3>Identity &amp; Locale</h3>
+              <p class="muted small">Configure your Raspberry Pi's network hostname and system timezone.</p>
+              <div class="setting-row">
+                <label for="set-hostname">Hostname</label>
+                <div class="input-action-pair">
+                  <input id="set-hostname" type="text" class="input" />
+                  <button id="btn-save-hostname" class="btn btn-primary btn-sm">Save</button>
+                </div>
+              </div>
+              <div class="setting-row">
+                <label for="set-timezone">System Timezone</label>
+                <div class="input-action-pair">
+                  <select id="set-timezone" class="input"></select>
+                  <button id="btn-save-timezone" class="btn btn-primary btn-sm">Apply</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Performance & Radios -->
+            <div class="card settings-card">
+              <h3>Performance &amp; Wireless</h3>
+              <p class="muted small">Tune CPU frequency scaling and toggle onboard radios.</p>
+              <div class="setting-row">
+                <label for="set-governor">CPU Frequency Governor</label>
+                <div class="input-action-pair">
+                  <select id="set-governor" class="input"></select>
+                  <button id="btn-save-governor" class="btn btn-primary btn-sm">Apply</button>
+                </div>
+              </div>
+              <div class="setting-row">
+                <label>Wireless Radios (rfkill)</label>
+                <div id="radios-list" class="radios-list"></div>
+              </div>
+            </div>
+
+            <!-- Managed System Services -->
+            <div class="card settings-card span-2">
+              <div class="card-head">
+                <div>
+                  <h3>System Services</h3>
+                  <p class="muted small">Start, stop, restart, or toggle boot auto-start for Pi services.</p>
+                </div>
+                <button id="btn-refresh-settings" class="btn btn-ghost btn-sm">Refresh</button>
+              </div>
+              <div id="services-settings-list" class="services-settings-list"></div>
+            </div>
+
+            <!-- Maintenance -->
+            <div class="card settings-card">
+              <h3>Maintenance &amp; Updates</h3>
+              <p class="muted small">Monitor OS package updates and reclaim Docker disk space.</p>
+              <div class="maint-box">
+                <div>
+                  <div class="maint-title">Debian / Raspberry Pi OS Packages</div>
+                  <div class="muted small" id="apt-status-text">Checking...</div>
+                </div>
+                <div class="action-group">
+                  <button id="btn-apt-view" class="btn btn-ghost btn-sm">View List</button>
+                  <button id="btn-apt-refresh" class="btn btn-secondary btn-sm">Refresh apt</button>
+                  <button id="btn-apt-upgrade" class="btn btn-primary btn-sm">Upgrade All</button>
+                </div>
+              </div>
+              <div class="maint-box">
+                <div>
+                  <div class="maint-title">Docker Storage</div>
+                  <div class="muted small" id="docker-disk-text">--</div>
+                </div>
+                <button id="btn-docker-prune" class="btn btn-amber btn-sm">Prune Unused Images</button>
+              </div>
+            </div>
+
+            <!-- Console Security -->
+            <div class="card settings-card">
+              <h3>Console Security</h3>
+              <p class="muted small">Update the password used to sign into this web console.</p>
+              <form id="change-password-form" class="pwd-form">
+                <input id="pwd-current" type="password" class="input" placeholder="Current password" required />
+                <input id="pwd-new" type="password" class="input" placeholder="New password (min 8 chars)" required />
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <button type="submit" class="btn btn-primary btn-sm">Update Password</button>
+                  <button type="button" id="btn-logout-all" class="btn btn-danger btn-sm">Sign Out All Devices</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Modal: Container Logs -->
+  <div id="logs-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-dialog modal-xl">
+      <div class="modal-header">
+        <div>
+          <h3 id="logs-modal-title">Container Logs</h3>
+          <span class="muted small" id="logs-modal-sub">Last 200 lines</span>
+        </div>
+        <div class="modal-header-actions">
+          <input id="logs-filter-input" type="search" class="input input-xs" placeholder="Filter log lines..." />
+          <select id="logs-tail-select" class="input input-xs">
+            <option value="100">100 lines</option>
+            <option value="200" selected>200 lines</option>
+            <option value="500">500 lines</option>
+          </select>
+          <button id="logs-refresh-btn" class="btn btn-secondary btn-xs">Refresh</button>
+          <button class="icon-btn modal-close" data-close="logs-modal">✕</button>
+        </div>
+      </div>
+      <pre id="logs-output" class="logs-pre"></pre>
+    </div>
+  </div>
+
+  <!-- Modal: File Editor / Image Preview -->
+  <div id="editor-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-dialog modal-xl">
+      <div class="modal-header">
+        <div>
+          <h3 id="editor-modal-title">File</h3>
+          <span class="muted small" id="editor-modal-path"></span>
+        </div>
+        <div class="modal-header-actions">
+          <span id="editor-ro-badge" class="badge badge-muted hidden">Read-only</span>
+          <a id="editor-download-link" class="btn btn-secondary btn-xs" download>Download</a>
+          <button id="editor-save-btn" class="btn btn-primary btn-xs">Save (Ctrl+S)</button>
+          <button class="icon-btn modal-close" data-close="editor-modal">✕</button>
+        </div>
+      </div>
+      <div id="editor-body" class="editor-body">
+        <textarea id="editor-textarea" class="code-editor" spellcheck="false"></textarea>
+        <div id="editor-image-wrap" class="image-preview-wrap hidden">
+          <img id="editor-image" alt="Preview" />
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: APT Package Updates & Live Upgrade -->
+  <div id="apt-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-dialog modal-xl">
+      <div class="modal-header">
+        <div>
+          <h3 id="apt-modal-title">Debian / Raspberry Pi OS Updates</h3>
+          <span class="muted small" id="apt-modal-sub">Checking upgradable packages...</span>
+        </div>
+        <div class="modal-header-actions">
+          <span id="apt-run-badge" class="badge badge-muted hidden">Idle</span>
+          <button id="apt-modal-upgrade-btn" class="btn btn-primary btn-xs">Upgrade All Now</button>
+          <button class="icon-btn modal-close" data-close="apt-modal">✕</button>
+        </div>
+      </div>
+      <div id="apt-pkg-list-wrap" class="apt-pkg-list-wrap"></div>
+      <pre id="apt-upgrade-log" class="logs-pre hidden"></pre>
+    </div>
+  </div>
+
+  <!-- Modal: Confirmation Dialog -->
+  <div id="confirm-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-dialog modal-sm">
+      <div class="modal-header">
+        <h3 id="confirm-title">Confirm Action</h3>
+        <button class="icon-btn modal-close" data-close="confirm-modal">✕</button>
+      </div>
+      <p id="confirm-message" class="confirm-msg"></p>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close="confirm-modal">Cancel</button>
+        <button id="confirm-ok-btn" class="btn btn-danger">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Power State Overlay -->
+  <div id="power-overlay" class="power-overlay hidden">
+    <div class="power-card">
+      <div id="power-icon-wrap" class="power-icon-wrap">
+        <div class="spinner-lg" id="power-spinner"></div>
+        <div class="power-check hidden" id="power-check">✓</div>
+      </div>
+      <h2 id="power-overlay-title">Rebooting Raspberry Pi...</h2>
+      <p id="power-overlay-msg">Waiting for the Pi to come back online.</p>
+      <div class="power-steps" id="power-steps">
+        <div class="power-step active" id="pstep-1"><span class="pstep-dot"></span><span>Initiating shutdown sequence</span></div>
+        <div class="power-step" id="pstep-2"><span class="pstep-dot"></span><span>Waiting for Pi to power cycle</span></div>
+        <div class="power-step" id="pstep-3"><span class="pstep-dot"></span><span>Waiting for Pi Console &amp; Docker to come back online</span></div>
+      </div>
+      <div class="power-meta-row">
+        <span class="badge badge-muted" id="power-elapsed">Elapsed: 0s</span>
+      </div>
+      <button id="power-return-btn" class="btn btn-primary hidden" style="margin-top:16px">Return to Console</button>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-stack" class="toast-stack"></div>
+
+  <script src="static/vendor/xterm.js"></script>
+  <script src="static/vendor/addon-fit.js"></script>
+  <script src="static/app.js?v=9"></script>
+</body>
+</html>

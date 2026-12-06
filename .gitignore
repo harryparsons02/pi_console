@@ -1,0 +1,22 @@
+# Secrets, auth hashes, active sessions, and runtime caches
+data/
+.env
+*.key
+*.pem
+
+# Python virtual environment & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Local host-specific service/proxy configs (use *.example templates in git)
+scripts/nginx-pi-console.conf
+scripts/pi-console.service
+
+# OS & editor files
+.DS_Store
+*.swp
+.vscode/
+.idea/
