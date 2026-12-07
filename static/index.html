@@ -570,6 +570,24 @@
     </div>
   </div>
 
+  <!-- Modal: Live Docker Container Update -->
+  <div id="docker-update-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-dialog modal-xl">
+      <div class="modal-header">
+        <div>
+          <h3 id="du-modal-title">Updating Container</h3>
+          <span class="muted small" id="du-modal-sub">Pulling latest image &amp; recreating in background (safe to close modal)</span>
+        </div>
+        <div class="modal-header-actions">
+          <span id="du-status-badge" class="badge badge-warn">Updating...</span>
+          <button class="icon-btn modal-close" data-close="docker-update-modal">✕</button>
+        </div>
+      </div>
+      <pre id="du-log-output" class="logs-pre"></pre>
+    </div>
+  </div>
+
   <!-- Modal: Confirmation Dialog -->
   <div id="confirm-modal" class="modal hidden">
     <div class="modal-backdrop"></div>
@@ -612,6 +630,6 @@
 
   <script src="static/vendor/xterm.js"></script>
   <script src="static/vendor/addon-fit.js"></script>
-  <script src="static/app.js?v=9"></script>
+  <script src="static/app.js?v=10"></script>
 </body>
 </html>

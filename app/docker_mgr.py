@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -87,6 +88,8 @@ class DockerManager:
         self._checking_versions = False
         self._last_version_check: float = 0.0
         self._executor = ThreadPoolExecutor(max_workers=6)
+        self._update_lock = threading.Lock()
+        self._update_jobs: dict[str, dict[str, Any]] = {}
         self._load_version_cache()
 
     @property
@@ -486,6 +489,7 @@ class DockerManager:
                     "compose_dir": compose_dir,
                     "compose_service": compose_service,
                     "can_update": bool(compose_dir and compose_service),
+                    "updating": bool(self._update_jobs.get(c.name, {}).get("running")),
                     "web_ui": web_ui,
                     "cpu_percent": stat.get("cpu_percent", 0.0) if state_obj.get("Running") else 0.0,
                     "mem_mb": stat.get("mem_mb", 0.0) if state_obj.get("Running") else 0.0,
@@ -538,7 +542,7 @@ class DockerManager:
 
         return {"ok": True, "name": name, "action": action}
 
-    def update_container(self, name: str) -> dict[str, Any]:
+    def start_container_update(self, name: str) -> dict[str, Any]:
         try:
             container = self.client.containers.get(name)
         except NotFound:
@@ -550,33 +554,85 @@ class DockerManager:
         if not compose_dir or not compose_service:
             raise ValueError("Container is not managed by Docker Compose")
 
-        pull_res = subprocess.run(
-            ["docker", "compose", "pull", compose_service],
-            cwd=compose_dir,
-            capture_output=True,
-            text=True,
-            timeout=300,
-            check=False,
-        )
-        if pull_res.returncode != 0:
-            raise RuntimeError(f"Pull failed: {(pull_res.stderr or pull_res.stdout).strip()[:300]}")
+        with self._update_lock:
+            existing = self._update_jobs.get(name)
+            if existing and existing.get("running"):
+                return {"ok": True, "name": name, "already_running": True}
+            job: dict[str, Any] = {
+                "name": name,
+                "running": True,
+                "started_at": int(time.time()),
+                "finished_at": None,
+                "exit_code": None,
+                "lines": [f"Starting update for '{name}' (service: {compose_service} in {compose_dir})..."],
+            }
+            self._update_jobs[name] = job
 
-        up_res = subprocess.run(
-            ["docker", "compose", "up", "-d", compose_service],
-            cwd=compose_dir,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-        if up_res.returncode != 0:
-            raise RuntimeError(f"Recreate failed: {(up_res.stderr or up_res.stdout).strip()[:300]}")
+        def _append(line: str) -> None:
+            with self._update_lock:
+                job["lines"].append(line)
+                if len(job["lines"]) > 1000:
+                    job["lines"] = job["lines"][-1000:]
 
-        return {
-            "ok": True,
-            "name": name,
-            "output": (pull_res.stdout + "\n" + up_res.stdout).strip()[-1000:],
-        }
+        def _run_step(cmd: list[str], cwd: str) -> int:
+            _append(f"$ {' '.join(cmd)}")
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                cleaned = raw.rstrip("\r\n")
+                if cleaned:
+                    _append(cleaned)
+            return proc.wait()
+
+        def _worker() -> None:
+            rc = 1
+            try:
+                rc = _run_step(["docker", "compose", "pull", "--policy", "always", compose_service], compose_dir)
+                if rc != 0:
+                    _append(f"=== Pull failed (exit {rc}) ===")
+                else:
+                    rc = _run_step(["docker", "compose", "up", "-d", compose_service], compose_dir)
+                    if rc == 0:
+                        _append(f"=== Container '{name}' updated and recreated successfully! ===")
+                    else:
+                        _append(f"=== Recreate failed (exit {rc}) ===")
+            except Exception as exc:
+                _append(f"ERROR: {exc}")
+                rc = 1
+            finally:
+                with self._update_lock:
+                    job["exit_code"] = rc
+                    job["finished_at"] = int(time.time())
+                    job["running"] = False
+                # Refresh local container stats right away
+                try:
+                    self.refresh_stats_sync()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True, "name": name, "already_running": False}
+
+    def get_update_status(self, name: str) -> dict[str, Any]:
+        with self._update_lock:
+            job = self._update_jobs.get(name)
+            if not job:
+                return {"name": name, "running": False, "exit_code": None, "log": ""}
+            return {
+                "name": name,
+                "running": job["running"],
+                "started_at": job["started_at"],
+                "finished_at": job["finished_at"],
+                "exit_code": job["exit_code"],
+                "log": "\n".join(job["lines"]),
+            }
 
     def get_logs(self, name: str, tail: int = 200) -> str:
         try:

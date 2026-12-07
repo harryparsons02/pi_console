@@ -278,15 +278,20 @@ async def container_action(
     loop = asyncio.get_running_loop()
     try:
         if action == "update":
-            res = await loop.run_in_executor(None, docker_manager.update_container, name)
-            # Trigger fresh version check in background
-            asyncio.create_task(docker_manager.check_all_updates(force=True))
-            return res
+            return await loop.run_in_executor(None, docker_manager.start_container_update, name)
         return await loop.run_in_executor(None, docker_manager.container_action, name, action)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/docker/containers/{name}/update-status")
+async def container_update_status(
+    name: str,
+    _: str = Depends(auth.require_auth),
+) -> dict[str, Any]:
+    return docker_manager.get_update_status(name)
 
 
 @app.get("/api/docker/containers/{name}/logs")

@@ -32,6 +32,7 @@
     editor: { path: null, writable: false },
     logs: { name: null, raw: "" },
     aptPollTimer: null,
+    dockerUpdatePollTimer: null,
     settings: null,
     confirmCallback: null,
   };
@@ -686,14 +687,15 @@
     $("overview-docker-list").innerHTML = containers
       .map((c) => {
         const v = c.version || {};
-        const verEl =
-          v.status === "update_available"
-            ? `<button class="badge badge-warn badge-action quick-update-btn has-tip" data-name="${esc(c.name)}" data-can-update="${c.can_update}" data-tip="${esc(
-                c.can_update
-                  ? `Update ${c.name}: ${v.current || c.tag} → ${v.latest || "latest"}`
-                  : `View ${c.name} in Containers tab`
-              )}">Update available ↗</button>`
-            : versionBadge(v);
+        const verEl = c.updating
+          ? `<button class="badge badge-warn badge-action quick-update-progress-btn" data-name="${esc(c.name)}">Updating... (View)</button>`
+          : v.status === "update_available"
+          ? `<button class="badge badge-warn badge-action quick-update-btn has-tip" data-name="${esc(c.name)}" data-can-update="${c.can_update}" data-tip="${esc(
+              c.can_update
+                ? `Update ${c.name}: ${v.current || c.tag} → ${v.latest || "latest"}`
+                : `View ${c.name} in Containers tab`
+            )}">Update available ↗</button>`
+          : versionBadge(v);
         return `
         <div class="mini-container-row">
           <div class="mini-container-left">
@@ -713,6 +715,10 @@
 
     $("overview-docker-list").querySelectorAll(".quick-restart-btn").forEach((b) => {
       b.addEventListener("click", () => doContainerAction(b.dataset.name, "restart", b));
+    });
+
+    $("overview-docker-list").querySelectorAll(".quick-update-progress-btn").forEach((b) => {
+      b.addEventListener("click", () => openDockerUpdateModal(b.dataset.name));
     });
 
     $("overview-docker-list").querySelectorAll(".quick-update-btn").forEach((b) => {
@@ -763,10 +769,11 @@
         const openBtn = c.web_ui
           ? `<a class="btn btn-ghost btn-xs" href="${esc(buildServiceUrl(c.web_ui))}" target="_blank" rel="noopener">Open ↗</a>`
           : "";
-        const updateBtn =
-          c.can_update && v.status === "update_available"
-            ? `<button class="btn btn-amber btn-xs c-action" data-name="${esc(c.name)}" data-act="update">Update</button>`
-            : "";
+        const updateBtn = c.updating
+          ? `<button class="btn btn-amber btn-xs c-update-progress" data-name="${esc(c.name)}">Updating...</button>`
+          : c.can_update && v.status === "update_available"
+          ? `<button class="btn btn-amber btn-xs c-action" data-name="${esc(c.name)}" data-act="update">Update</button>`
+          : "";
         const startStopBtn = c.running
           ? `<button class="btn btn-ghost btn-xs c-action" data-name="${esc(c.name)}" data-act="stop">Stop</button>`
           : `<button class="btn btn-primary btn-xs c-action" data-name="${esc(c.name)}" data-act="start">Start</button>`;
@@ -829,16 +836,32 @@
       });
     });
 
+    tbody.querySelectorAll(".c-update-progress").forEach((btn) => {
+      btn.addEventListener("click", () => openDockerUpdateModal(btn.dataset.name));
+    });
+
     tbody.querySelectorAll(".c-logs").forEach((btn) => {
       btn.addEventListener("click", () => openContainerLogs(btn.dataset.name));
     });
   }
 
   async function doContainerAction(name, action, btnEl) {
+    if (action === "update") {
+      try {
+        await api(`api/docker/containers/${encodeURIComponent(name)}/update`, { method: "POST" });
+        toast(`Updating "${name}" in background...`);
+        openDockerUpdateModal(name);
+        loadContainers();
+      } catch (err) {
+        toast(`Failed to start update for ${name}: ${err.message}`, "err");
+      }
+      return;
+    }
+
     const origText = btnEl ? btnEl.textContent : "";
     if (btnEl) {
       btnEl.disabled = true;
-      btnEl.textContent = action === "update" ? "Updating..." : "...";
+      btnEl.textContent = "...";
     }
     try {
       await api(`api/docker/containers/${encodeURIComponent(name)}/${action}`, { method: "POST" });
@@ -852,6 +875,53 @@
         btnEl.textContent = origText;
       }
     }
+  }
+
+  function openDockerUpdateModal(name) {
+    $("du-modal-title").textContent = `Updating ${name}`;
+    $("du-modal-sub").textContent = "Pulling latest image & recreating in background (safe to close modal)";
+    $("du-status-badge").className = "badge badge-warn";
+    $("du-status-badge").textContent = "Updating...";
+    $("du-log-output").textContent = "Starting update...";
+    openModal("docker-update-modal");
+
+    if (state.dockerUpdatePollTimer) clearInterval(state.dockerUpdatePollTimer);
+
+    const pollOnce = async () => {
+      try {
+        const st = await api(`api/docker/containers/${encodeURIComponent(name)}/update-status`);
+        const pre = $("du-log-output");
+        pre.textContent = st.log || "Waiting for output...";
+        pre.scrollTop = pre.scrollHeight;
+
+        const badge = $("du-status-badge");
+        if (st.running) {
+          badge.className = "badge badge-warn";
+          badge.textContent = "Updating...";
+        } else {
+          if (state.dockerUpdatePollTimer) {
+            clearInterval(state.dockerUpdatePollTimer);
+            state.dockerUpdatePollTimer = null;
+          }
+          if (st.exit_code === 0) {
+            badge.className = "badge badge-ok";
+            badge.textContent = "Updated!";
+            toast(`Container "${name}" updated successfully!`);
+            try {
+              await api("api/docker/check-updates", { method: "POST" });
+            } catch (_) {}
+          } else {
+            badge.className = "badge badge-danger";
+            badge.textContent = `Failed (exit ${st.exit_code})`;
+            toast(`Update failed for "${name}" — check log output.`, "err");
+          }
+          loadContainers();
+        }
+      } catch (_) {}
+    };
+
+    pollOnce();
+    state.dockerUpdatePollTimer = setInterval(pollOnce, 1200);
   }
 
   async function checkDockerUpdates() {
@@ -1904,6 +1974,7 @@
         closeModal("editor-modal");
         closeModal("confirm-modal");
         closeModal("apt-modal");
+        closeModal("docker-update-modal");
       }
     });
 
