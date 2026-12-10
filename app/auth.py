@@ -1,17 +1,24 @@
-"""Hardened authentication, server-side sessions, and rate limiting for Pi Console."""
+"""Hardened authentication, TOTP 2FA, server-side sessions, and rate limiting for Pi Console."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
+import io
 import json
 import os
+import re
 import secrets
+import socket
 import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
 
+import pyotp
+import qrcode
+import qrcode.image.svg
 from fastapi import HTTPException, Request, Response, WebSocket
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
@@ -23,6 +30,7 @@ COOKIE_NAME = "pi_console_session"
 DEFAULT_MAX_AGE = 60 * 60 * 24 * 7   # 7 days
 REMEMBER_MAX_AGE = 60 * 60 * 24 * 30  # 30 days
 PBKDF2_ITERATIONS = 310_000
+CHALLENGE_MAX_AGE = 300               # 5 minutes to complete 2FA step
 
 # Rate limiting thresholds (per-IP & global)
 IP_SOFT_LIMIT = 5          # 5 failures -> 5 minute lockout
@@ -36,6 +44,10 @@ _lock = threading.Lock()
 _ip_failures: dict[str, list[float]] = {}
 _ip_lockout_until: dict[str, float] = {}
 _global_failures: list[float] = []
+# Pending 2FA enrollment secret held in memory only until verified
+_pending_totp: dict[str, Any] = {}
+# Track used/invalidated challenge nonces so each challenge is single-use
+_used_challenges: dict[str, float] = {}
 
 
 def _ensure_data_dir() -> None:
@@ -60,6 +72,10 @@ def _load_auth_data() -> dict[str, Any]:
             "salt": None,
             "iterations": PBKDF2_ITERATIONS,
             "username": "pi",
+            "totp_enabled": False,
+            "totp_secret": None,
+            "totp_last_step": 0,
+            "recovery_codes": [],
             "created_at": time.time(),
         }
         _atomic_write_json(AUTH_FILE, data)
@@ -76,7 +92,6 @@ def _load_sessions() -> dict[str, dict[str, Any]]:
         with SESSIONS_FILE.open("r", encoding="utf-8") as f:
             data = json.load(f)
         now = time.time()
-        # Prune expired sessions
         active = {sid: meta for sid, meta in data.items() if meta.get("expires_at", 0) > now}
         if len(active) != len(data):
             _atomic_write_json(SESSIONS_FILE, active)
@@ -99,9 +114,56 @@ def _hash_password(password: str, salt_hex: str, iterations: int = PBKDF2_ITERAT
     return dk.hex()
 
 
+def _hash_recovery_code(code: str, salt_hex: str) -> str:
+    normalized = re.sub(r"[^A-Z0-9]", "", code.upper())
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        normalized.encode("utf-8"),
+        bytes.fromhex(salt_hex),
+        100_000,
+    )
+    return dk.hex()
+
+
+def _generate_recovery_codes(count: int = 8) -> tuple[list[str], list[dict[str, str]]]:
+    plain: list[str] = []
+    hashed: list[dict[str, str]] = []
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # Avoid ambiguous 0/O/1/I
+    for _ in range(count):
+        part1 = "".join(secrets.choice(alphabet) for _ in range(4))
+        part2 = "".join(secrets.choice(alphabet) for _ in range(4))
+        code = f"{part1}-{part2}"
+        salt = secrets.token_hex(12)
+        plain.append(code)
+        hashed.append({"salt": salt, "hash": _hash_recovery_code(code, salt)})
+    return plain, hashed
+
+
+def _make_qr_svg_data_uri(provisioning_uri: str) -> str:
+    img = qrcode.make(provisioning_uri, image_factory=qrcode.image.svg.SvgPathImage, box_size=8, border=2)
+    buf = io.BytesIO()
+    img.save(buf)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/svg+xml;base64,{b64}"
+
+
 def is_setup_complete() -> bool:
     data = _load_auth_data()
     return bool(data.get("password_hash") and data.get("salt"))
+
+
+def is_2fa_enabled() -> bool:
+    data = _load_auth_data()
+    return bool(data.get("totp_enabled") and data.get("totp_secret"))
+
+
+def get_2fa_status() -> dict[str, Any]:
+    data = _load_auth_data()
+    enabled = bool(data.get("totp_enabled") and data.get("totp_secret"))
+    return {
+        "enabled": enabled,
+        "recovery_codes_remaining": len(data.get("recovery_codes") or []) if enabled else 0,
+    }
 
 
 def get_username() -> str:
@@ -158,7 +220,6 @@ def change_password(current_password: str, new_password: str) -> None:
         data["secret_key"] = secrets.token_hex(32)
         data["updated_at"] = time.time()
         _atomic_write_json(AUTH_FILE, data)
-        # Immediately revoke all existing server-side sessions
         _save_sessions({})
 
 
@@ -171,16 +232,189 @@ def verify_credentials(username: str, password: str, check_user: bool = True) ->
     expected_user = (data.get("username") or "pi").lower()
     given_user = (username or "").strip().lower()
 
-    # Always run PBKDF2 regardless of username match to eliminate timing oracle
     actual_hash = _hash_password(password or "", data["salt"], stored_iters)
     pwd_ok = hmac.compare_digest(data["password_hash"], actual_hash)
     user_ok = True if not check_user else hmac.compare_digest(expected_user, given_user)
     return bool(pwd_ok and user_ok)
 
 
+def _verify_totp_secret(secret: str, code: str, last_step: int = 0) -> tuple[bool, int]:
+    """Verify a 6-digit TOTP code with +-1 window tolerance & replay protection."""
+    clean = re.sub(r"\s+", "", code or "")
+    if not re.match(r"^\d{6}$", clean):
+        return False, last_step
+    totp = pyotp.TOTP(secret)
+    now = int(time.time())
+    current_step = now // totp.interval
+    for offset in (0, -1, 1):
+        step = current_step + offset
+        if step <= last_step:
+            continue
+        expected = totp.at(step * totp.interval)
+        if hmac.compare_digest(expected, clean):
+            return True, step
+    return False, last_step
+
+
+def verify_second_factor(code: str) -> tuple[bool, str]:
+    """Verify either a live 6-digit TOTP code or a single-use recovery code."""
+    with _lock:
+        data = _load_auth_data()
+        if not data.get("totp_enabled") or not data.get("totp_secret"):
+            return True, "none"
+
+        ok, new_step = _verify_totp_secret(
+            data["totp_secret"],
+            code,
+            int(data.get("totp_last_step") or 0),
+        )
+        if ok:
+            data["totp_last_step"] = new_step
+            _atomic_write_json(AUTH_FILE, data)
+            return True, "totp"
+
+        # Try single-use recovery codes (format XXXX-XXXX)
+        codes = data.get("recovery_codes") or []
+        matched_idx = -1
+        for idx, item in enumerate(codes):
+            cand = _hash_recovery_code(code or "", item["salt"])
+            if hmac.compare_digest(item["hash"], cand):
+                matched_idx = idx
+                break
+        if matched_idx >= 0:
+            codes.pop(matched_idx)
+            data["recovery_codes"] = codes
+            _atomic_write_json(AUTH_FILE, data)
+            return True, "recovery"
+
+        return False, "invalid"
+
+
+def begin_2fa_setup(current_password: str) -> dict[str, Any]:
+    if not verify_credentials(get_username(), current_password, check_user=False):
+        raise HTTPException(status_code=403, detail="Current password is incorrect")
+    if is_2fa_enabled():
+        raise HTTPException(status_code=400, detail="2FA is already enabled. Disable it first to re-enroll.")
+
+    secret = pyotp.random_base32()
+    host_label = socket.gethostname() or "raspberrypi"
+    account = f"{get_username()}@{host_label}"
+    uri = pyotp.TOTP(secret).provisioning_uri(name=account, issuer_name="Pi Console")
+    qr_data_uri = _make_qr_svg_data_uri(uri)
+
+    with _lock:
+        _pending_totp.clear()
+        _pending_totp.update({"secret": secret, "created_at": time.time()})
+
+    return {
+        "secret": secret,
+        "account": account,
+        "issuer": "Pi Console",
+        "qr_svg": qr_data_uri,
+    }
+
+
+def confirm_2fa_setup(code: str) -> dict[str, Any]:
+    with _lock:
+        secret = _pending_totp.get("secret")
+        created_at = _pending_totp.get("created_at", 0)
+        if not secret or (time.time() - created_at) > 600:
+            raise HTTPException(status_code=400, detail="2FA setup session expired. Please start setup again.")
+        ok, step = _verify_totp_secret(secret, code, last_step=0)
+        if not ok:
+            raise HTTPException(status_code=400, detail="Invalid 6-digit authenticator code. Check your device clock and try again.")
+
+        plain_codes, hashed_codes = _generate_recovery_codes(8)
+        data = _load_auth_data()
+        data["totp_enabled"] = True
+        data["totp_secret"] = secret
+        data["totp_last_step"] = step
+        data["recovery_codes"] = hashed_codes
+        data["updated_at"] = time.time()
+        _atomic_write_json(AUTH_FILE, data)
+        _pending_totp.clear()
+
+    return {
+        "ok": True,
+        "enabled": True,
+        "recovery_codes": plain_codes,
+    }
+
+
+def disable_2fa(current_password: str, code: str) -> dict[str, Any]:
+    if not verify_credentials(get_username(), current_password, check_user=False):
+        raise HTTPException(status_code=403, detail="Current password is incorrect")
+    if not is_2fa_enabled():
+        return {"ok": True, "enabled": False}
+    ok, _ = verify_second_factor(code)
+    if not ok:
+        raise HTTPException(status_code=403, detail="Invalid authenticator or recovery code")
+    with _lock:
+        data = _load_auth_data()
+        data["totp_enabled"] = False
+        data["totp_secret"] = None
+        data["totp_last_step"] = 0
+        data["recovery_codes"] = []
+        data["updated_at"] = time.time()
+        _atomic_write_json(AUTH_FILE, data)
+    return {"ok": True, "enabled": False}
+
+
+def regenerate_recovery_codes(current_password: str, code: str) -> dict[str, Any]:
+    if not verify_credentials(get_username(), current_password, check_user=False):
+        raise HTTPException(status_code=403, detail="Current password is incorrect")
+    if not is_2fa_enabled():
+        raise HTTPException(status_code=400, detail="2FA is not enabled")
+    ok, _ = verify_second_factor(code)
+    if not ok:
+        raise HTTPException(status_code=403, detail="Invalid authenticator code")
+    with _lock:
+        plain_codes, hashed_codes = _generate_recovery_codes(8)
+        data = _load_auth_data()
+        data["recovery_codes"] = hashed_codes
+        data["updated_at"] = time.time()
+        _atomic_write_json(AUTH_FILE, data)
+    return {"ok": True, "recovery_codes": plain_codes}
+
+
 def _get_serializer() -> URLSafeTimedSerializer:
     data = _load_auth_data()
     return URLSafeTimedSerializer(data["secret_key"], salt="pi-console-auth-v2")
+
+
+def _get_challenge_serializer() -> URLSafeTimedSerializer:
+    data = _load_auth_data()
+    return URLSafeTimedSerializer(data["secret_key"], salt="pi-console-2fa-challenge-v1")
+
+
+def create_2fa_challenge(username: str, remember: bool, client_ip: str) -> str:
+    nonce = secrets.token_urlsafe(16)
+    return _get_challenge_serializer().dumps(
+        {"u": username, "r": bool(remember), "ip": client_ip, "n": nonce}
+    )
+
+
+def consume_2fa_challenge(challenge_token: str, client_ip: str, mark_used: bool = False) -> dict[str, Any]:
+    try:
+        payload = _get_challenge_serializer().loads(challenge_token, max_age=CHALLENGE_MAX_AGE)
+    except (BadSignature, SignatureExpired):
+        raise HTTPException(status_code=401, detail="2FA challenge expired. Please sign in again.")
+
+    if payload.get("ip") != client_ip:
+        raise HTTPException(status_code=401, detail="2FA challenge IP mismatch. Please sign in again.")
+
+    nonce = payload.get("n")
+    with _lock:
+        now = time.time()
+        # Prune old nonces
+        for k in [k for k, ts in _used_challenges.items() if now - ts > CHALLENGE_MAX_AGE + 60]:
+            del _used_challenges[k]
+        if nonce in _used_challenges:
+            raise HTTPException(status_code=401, detail="2FA challenge already used. Please sign in again.")
+        if mark_used and nonce:
+            _used_challenges[nonce] = now
+
+    return payload
 
 
 def check_rate_limit(client_ip: str) -> None:
@@ -193,7 +427,6 @@ def check_rate_limit(client_ip: str) -> None:
                 status_code=429,
                 detail=f"Too many failed login attempts. Try again in {remaining}s.",
             )
-        # Global distributed brute-force guard
         recent_global = [t for t in _global_failures if now - t < GLOBAL_WINDOW_SEC]
         _global_failures[:] = recent_global
         if len(recent_global) >= GLOBAL_MAX_ATTEMPTS:

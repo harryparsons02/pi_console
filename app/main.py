@@ -90,6 +90,24 @@ class ChangePasswordPayload(BaseModel):
     new_password: str
 
 
+class TwoFactorLoginPayload(BaseModel):
+    challenge_token: str
+    code: str
+
+
+class TwoFactorBeginPayload(BaseModel):
+    current_password: str
+
+
+class TwoFactorConfirmPayload(BaseModel):
+    code: str
+
+
+class TwoFactorDisablePayload(BaseModel):
+    current_password: str
+    code: str
+
+
 class FileWritePayload(BaseModel):
     path: str
     content: str
@@ -164,6 +182,7 @@ async def auth_status(request: Request) -> dict[str, Any]:
         "setup_complete": setup_done,
         "authenticated": bool(user),
         "username": user or auth.get_username(),
+        "two_factor_enabled": auth.is_2fa_enabled() if setup_done else False,
     }
 
 
@@ -184,10 +203,80 @@ async def auth_login(payload: LoginPayload, request: Request, response: Response
         auth.record_failed_attempt(client_ip)
         sec_log.warning("Failed login attempt for user=%r from ip=%s", payload.username, client_ip)
         raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    if auth.is_2fa_enabled():
+        challenge_token = auth.create_2fa_challenge(auth.get_username(), payload.remember, client_ip)
+        return {
+            "ok": False,
+            "requires_2fa": True,
+            "challenge_token": challenge_token,
+        }
+
     auth.clear_failed_attempts(client_ip)
     auth.create_session_cookie(response, request, auth.get_username(), remember=payload.remember)
     sec_log.info("Successful login for user=%r from ip=%s", auth.get_username(), client_ip)
-    return {"ok": True, "username": auth.get_username()}
+    return {"ok": True, "requires_2fa": False, "username": auth.get_username()}
+
+
+@app.post("/api/auth/login/2fa")
+async def auth_login_2fa(
+    payload: TwoFactorLoginPayload,
+    request: Request,
+    response: Response,
+) -> dict[str, Any]:
+    client_ip = auth.get_client_ip(request)
+    auth.check_rate_limit(client_ip)
+    # Validate challenge first (without marking used yet in case code is mistyped once)
+    chal = auth.consume_2fa_challenge(payload.challenge_token, client_ip, mark_used=False)
+    ok, method = auth.verify_second_factor(payload.code)
+    if not ok:
+        auth.record_failed_attempt(client_ip)
+        sec_log.warning("Failed 2FA verification for user=%r from ip=%s", chal.get("u"), client_ip)
+        raise HTTPException(status_code=401, detail="Invalid authenticator or recovery code")
+
+    # Mark challenge single-use now that verification succeeded
+    auth.consume_2fa_challenge(payload.challenge_token, client_ip, mark_used=True)
+    auth.clear_failed_attempts(client_ip)
+    auth.create_session_cookie(response, request, chal["u"], remember=bool(chal.get("r", True)))
+    sec_log.info("Successful 2FA (%s) login for user=%r from ip=%s", method, chal["u"], client_ip)
+    return {"ok": True, "username": chal["u"], "method": method}
+
+
+@app.get("/api/auth/2fa/status")
+async def auth_2fa_status(_: str = Depends(auth.require_auth)) -> dict[str, Any]:
+    return auth.get_2fa_status()
+
+
+@app.post("/api/auth/2fa/setup")
+async def auth_2fa_setup(
+    payload: TwoFactorBeginPayload,
+    _: str = Depends(auth.require_auth),
+) -> dict[str, Any]:
+    return auth.begin_2fa_setup(payload.current_password)
+
+
+@app.post("/api/auth/2fa/confirm")
+async def auth_2fa_confirm(
+    payload: TwoFactorConfirmPayload,
+    _: str = Depends(auth.require_auth),
+) -> dict[str, Any]:
+    return auth.confirm_2fa_setup(payload.code)
+
+
+@app.post("/api/auth/2fa/disable")
+async def auth_2fa_disable(
+    payload: TwoFactorDisablePayload,
+    _: str = Depends(auth.require_auth),
+) -> dict[str, Any]:
+    return auth.disable_2fa(payload.current_password, payload.code)
+
+
+@app.post("/api/auth/2fa/recovery-codes")
+async def auth_2fa_regen_recovery(
+    payload: TwoFactorDisablePayload,
+    _: str = Depends(auth.require_auth),
+) -> dict[str, Any]:
+    return auth.regenerate_recovery_codes(payload.current_password, payload.code)
 
 
 @app.post("/api/auth/logout")

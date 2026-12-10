@@ -3,7 +3,8 @@
   "use strict";
 
   const state = {
-    auth: { setup_complete: false, authenticated: false, username: "pi" },
+    auth: { setup_complete: false, authenticated: false, username: "pi", challengeToken: null },
+    totp: { mode: "enable", secret: "", recoveryCodes: [] },
     activeTab: "overview",
     sse: null,
     lastTelemetryAt: 0,
@@ -159,11 +160,18 @@
 
   // ---------- Auth ----------
   function showAuthView(isLogin) {
+    state.auth.challengeToken = null;
     $("app-shell").classList.add("hidden");
     $("auth-view").classList.remove("hidden");
     $("auth-error").classList.add("hidden");
+    $("auth-step-creds").classList.remove("hidden");
+    $("auth-step-2fa").classList.add("hidden");
+    $("auth-username").required = true;
+    $("auth-password").required = true;
+    $("auth-2fa-code").required = false;
     $("auth-password").value = "";
     $("auth-password-confirm").value = "";
+    $("auth-2fa-code").value = "";
     $("auth-username").value = state.auth.username || "pi";
 
     if (isLogin) {
@@ -184,10 +192,24 @@
     setTimeout(() => $("auth-password").focus(), 50);
   }
 
+  function show2FALoginStep(challengeToken) {
+    state.auth.challengeToken = challengeToken;
+    $("auth-error").classList.add("hidden");
+    $("auth-step-creds").classList.add("hidden");
+    $("auth-step-2fa").classList.remove("hidden");
+    $("auth-username").required = false;
+    $("auth-password").required = false;
+    $("auth-2fa-code").required = true;
+    $("auth-2fa-code").value = "";
+    $("auth-subtitle").textContent = "Two-Factor Verification Required";
+    $("auth-submit").textContent = "Verify & Sign In";
+    setTimeout(() => $("auth-2fa-code").focus(), 50);
+  }
+
   async function checkAuthAndBoot() {
     try {
       const status = await api("api/auth/status");
-      state.auth = status;
+      state.auth = { ...status, challengeToken: null };
       if (!status.setup_complete) {
         showAuthView(false);
         return;
@@ -206,26 +228,48 @@
     e.preventDefault();
     const errBox = $("auth-error");
     errBox.classList.add("hidden");
-    const username = $("auth-username").value.trim() || "pi";
-    const password = $("auth-password").value;
     const btn = $("auth-submit");
     btn.disabled = true;
 
     try {
+      if (state.auth.challengeToken) {
+        const code = $("auth-2fa-code").value.trim();
+        if (!code) throw new Error("Please enter your 6-digit authenticator code or recovery code.");
+        const res = await api("api/auth/login/2fa", {
+          method: "POST",
+          body: { challenge_token: state.auth.challengeToken, code },
+        });
+        state.auth.challengeToken = null;
+        state.auth.authenticated = true;
+        if (res.method === "recovery") {
+          toast("Signed in with a single-use recovery code.", "warn");
+        }
+        enterApp();
+        return;
+      }
+
+      const username = $("auth-username").value.trim() || "pi";
+      const password = $("auth-password").value;
+
       if (!state.auth.setup_complete) {
         const confirm = $("auth-password-confirm").value;
-        if (password.length < 6) throw new Error("Password must be at least 6 characters.");
+        if (password.length < 8) throw new Error("Password must be at least 8 characters.");
         if (password !== confirm) throw new Error("Passwords do not match.");
         await api("api/auth/setup", { method: "POST", body: { username, password } });
         state.auth.setup_complete = true;
         state.auth.authenticated = true;
         toast("Password created! Welcome to Pi Console.");
+        enterApp();
       } else {
         const remember = $("auth-remember").checked;
-        await api("api/auth/login", { method: "POST", body: { username, password, remember } });
+        const res = await api("api/auth/login", { method: "POST", body: { username, password, remember } });
+        if (res.requires_2fa && res.challenge_token) {
+          show2FALoginStep(res.challenge_token);
+          return;
+        }
         state.auth.authenticated = true;
+        enterApp();
       }
-      enterApp();
     } catch (err) {
       errBox.textContent = err.message;
       errBox.classList.remove("hidden");
@@ -1469,11 +1513,161 @@
   // ---------- Pi Settings ----------
   async function loadSettings() {
     try {
-      const data = await api("api/system/settings");
+      const [data, tfa] = await Promise.all([
+        api("api/system/settings"),
+        api("api/auth/2fa/status"),
+      ]);
       state.settings = data;
       renderSettings(data);
+      render2FAStatus(tfa);
     } catch (err) {
       toast(`Settings error: ${err.message}`, "err");
+    }
+  }
+
+  function render2FAStatus(tfa) {
+    const badge = $("totp-status-badge");
+    const desc = $("totp-status-desc");
+    if (tfa && tfa.enabled) {
+      badge.className = "badge badge-ok";
+      badge.textContent = "Enabled";
+      desc.textContent = `Authenticator app required on sign-in • ${tfa.recovery_codes_remaining} recovery code${tfa.recovery_codes_remaining === 1 ? "" : "s"} remaining.`;
+      $("btn-totp-enable").classList.add("hidden");
+      $("btn-totp-regen").classList.remove("hidden");
+      $("btn-totp-disable").classList.remove("hidden");
+    } else {
+      badge.className = "badge badge-warn";
+      badge.textContent = "Off";
+      desc.textContent = "Recommended when exposed via Tailscale Funnel — works with Apple Passwords, Google Authenticator, 1Password, or Authy.";
+      $("btn-totp-enable").classList.remove("hidden");
+      $("btn-totp-regen").classList.add("hidden");
+      $("btn-totp-disable").classList.add("hidden");
+    }
+  }
+
+  function openTotpModal(mode) {
+    state.totp.mode = mode;
+    $("totp-pane-password").classList.remove("hidden");
+    $("totp-pane-qr").classList.add("hidden");
+    $("totp-pane-recovery").classList.add("hidden");
+    $("totp-pwd-error").classList.add("hidden");
+    $("totp-verify-error").classList.add("hidden");
+    $("totp-cur-password").value = "";
+    $("totp-extra-code").value = "";
+    $("totp-verify-code").value = "";
+
+    const nextBtn = $("totp-pwd-next-btn");
+    if (mode === "enable") {
+      $("totp-modal-title").textContent = "Set Up Authenticator 2FA";
+      $("totp-pwd-desc").textContent = "Enter your current console password to generate your private authenticator QR code.";
+      $("totp-extra-code-wrap").classList.add("hidden");
+      nextBtn.textContent = "Continue";
+      nextBtn.className = "btn btn-primary";
+    } else if (mode === "regen") {
+      $("totp-modal-title").textContent = "Regenerate Recovery Codes";
+      $("totp-pwd-desc").textContent = "This replaces all unused recovery codes with 8 new ones. Confirm your password and current authenticator code.";
+      $("totp-extra-code-wrap").classList.remove("hidden");
+      nextBtn.textContent = "Generate New Codes";
+      nextBtn.className = "btn btn-amber";
+    } else {
+      $("totp-modal-title").textContent = "Disable Two-Factor Authentication";
+      $("totp-pwd-desc").textContent = "Confirm your password and a valid authenticator (or recovery) code to turn off 2FA.";
+      $("totp-extra-code-wrap").classList.remove("hidden");
+      nextBtn.textContent = "Disable 2FA";
+      nextBtn.className = "btn btn-danger";
+    }
+    openModal("totp-modal");
+    setTimeout(() => $("totp-cur-password").focus(), 60);
+  }
+
+  function showRecoveryCodesPane(codes) {
+    state.totp.recoveryCodes = codes || [];
+    $("totp-modal-title").textContent = "Save Your Recovery Codes";
+    $("totp-pane-password").classList.add("hidden");
+    $("totp-pane-qr").classList.add("hidden");
+    $("totp-pane-recovery").classList.remove("hidden");
+    $("totp-recovery-grid").innerHTML = state.totp.recoveryCodes
+      .map((c) => `<div class="recovery-code">${esc(c)}</div>`)
+      .join("");
+  }
+
+  async function handleTotpPasswordStep() {
+    const errBox = $("totp-pwd-error");
+    errBox.classList.add("hidden");
+    const current_password = $("totp-cur-password").value;
+    if (!current_password) {
+      errBox.textContent = "Please enter your current password.";
+      errBox.classList.remove("hidden");
+      return;
+    }
+
+    const btn = $("totp-pwd-next-btn");
+    btn.disabled = true;
+    try {
+      if (state.totp.mode === "enable") {
+        const res = await api("api/auth/2fa/setup", {
+          method: "POST",
+          body: { current_password },
+        });
+        state.totp.secret = res.secret;
+        $("totp-qr-img").src = res.qr_svg;
+        $("totp-secret-text").textContent = res.secret;
+        $("totp-pane-password").classList.add("hidden");
+        $("totp-pane-qr").classList.remove("hidden");
+        setTimeout(() => $("totp-verify-code").focus(), 60);
+      } else {
+        const code = $("totp-extra-code").value.trim();
+        if (!code) throw new Error("Please enter your authenticator or recovery code.");
+        if (state.totp.mode === "regen") {
+          const res = await api("api/auth/2fa/recovery-codes", {
+            method: "POST",
+            body: { current_password, code },
+          });
+          showRecoveryCodesPane(res.recovery_codes);
+          loadSettings();
+          toast("Generated 8 new recovery codes.");
+        } else {
+          await api("api/auth/2fa/disable", {
+            method: "POST",
+            body: { current_password, code },
+          });
+          closeModal("totp-modal");
+          loadSettings();
+          toast("Two-factor authentication disabled.", "warn");
+        }
+      }
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.classList.remove("hidden");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function handleTotpConfirmSetup() {
+    const errBox = $("totp-verify-error");
+    errBox.classList.add("hidden");
+    const code = $("totp-verify-code").value.trim();
+    if (!code) {
+      errBox.textContent = "Enter the 6-digit code shown in your authenticator app.";
+      errBox.classList.remove("hidden");
+      return;
+    }
+    const btn = $("totp-verify-btn");
+    btn.disabled = true;
+    try {
+      const res = await api("api/auth/2fa/confirm", {
+        method: "POST",
+        body: { code },
+      });
+      showRecoveryCodesPane(res.recovery_codes);
+      loadSettings();
+      toast("Two-factor authentication enabled!");
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.classList.remove("hidden");
+    } finally {
+      btn.disabled = false;
     }
   }
 
@@ -1847,6 +2041,7 @@
   // ---------- Event Wiring ----------
   function wireEvents() {
     $("auth-form").addEventListener("submit", handleAuthSubmit);
+    $("auth-2fa-back").addEventListener("click", () => showAuthView(true));
     $("logout-btn").addEventListener("click", handleLogout);
     $("theme-toggle").addEventListener("click", toggleTheme);
 
@@ -1975,6 +2170,7 @@
         closeModal("confirm-modal");
         closeModal("apt-modal");
         closeModal("docker-update-modal");
+        closeModal("totp-modal");
       }
     });
 
@@ -2048,6 +2244,41 @@
         },
       });
     });
+    // 2FA Controls
+    $("btn-totp-enable").addEventListener("click", () => openTotpModal("enable"));
+    $("btn-totp-regen").addEventListener("click", () => openTotpModal("regen"));
+    $("btn-totp-disable").addEventListener("click", () => openTotpModal("disable"));
+    $("totp-pwd-next-btn").addEventListener("click", handleTotpPasswordStep);
+    $("totp-verify-btn").addEventListener("click", handleTotpConfirmSetup);
+    $("totp-copy-secret").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(state.totp.secret);
+        toast("Setup key copied to clipboard.");
+      } catch (_) {
+        toast("Select and copy the key manually.", "warn");
+      }
+    });
+    $("totp-copy-codes").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(state.totp.recoveryCodes.join("\n"));
+        toast("All 8 recovery codes copied to clipboard.");
+      } catch (_) {
+        toast("Select and copy the codes manually.", "warn");
+      }
+    });
+    $("totp-cur-password").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && state.totp.mode === "enable") {
+        e.preventDefault();
+        handleTotpPasswordStep();
+      }
+    });
+    $("totp-verify-code").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        handleTotpConfirmSetup();
+      }
+    });
+
     $("btn-logout-all").addEventListener("click", () => {
       confirmDialog({
         title: "Sign out all devices?",

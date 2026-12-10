@@ -33,6 +33,7 @@ No Node.js build step, no heavy database, and zero external CDN dependencies.
 ## Security Model
 
 - **Password Protection:** First-run setup hashes your password with **PBKDF2-HMAC-SHA256 (310,000 iterations)** + 128-bit random salt, verified in constant time (no username timing oracle). Credentials are stored with `0600` permissions in `data/auth.json` (git-ignored).
+- **Authenticator 2FA (TOTP + Recovery Codes):** Optional RFC 6238 TOTP 2FA (compatible with Apple Passwords, Google Authenticator, 1Password, Authy, Bitwarden) with offline locally generated SVG QR codes, code-replay prevention, single-use hashed recovery codes, and IP-bound 5-minute challenge tokens.
 - **Server-Side Revocable Sessions:** Signed `HttpOnly` (`Secure` over HTTPS, `SameSite=Lax`) session cookies backed by `data/sessions.json` (`0600`), with single-session logout and **Sign Out All Devices**.
 - **Brute-Force Protection:** Progressive per-IP lockouts (5 failures → 5 min, 10 failures → 30 min) plus a global multi-IP cap.
 - **CSRF & CSWSH Defense:** Strict same-origin `Origin`/`Referer` checks on all mutating HTTP requests and WebSocket handshakes, plus `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and strict `CSP` headers.
