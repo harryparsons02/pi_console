@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -11,7 +12,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, WebSocket
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -38,7 +39,14 @@ async def lifespan(app: FastAPI):
         t.cancel()
 
 
-app = FastAPI(title="Pi Console", version="1.0.0", lifespan=lifespan)
+app = FastAPI(
+    title="Pi Console",
+    version="1.0.0",
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -63,6 +71,10 @@ async def security_middleware(request: Request, call_next):
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault("X-Robots-Tag", "noindex, nofollow, noarchive")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if auth.is_https_request(request):
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     response.headers.setdefault(
         "Content-Security-Policy",
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none';",
@@ -160,14 +172,20 @@ async def serve_index() -> HTMLResponse:
     return HTMLResponse(index_file.read_text(encoding="utf-8"))
 
 
+@app.get("/robots.txt", response_class=PlainTextResponse)
+async def robots_txt() -> PlainTextResponse:
+    return PlainTextResponse("User-agent: *\nDisallow: /\n")
+
+
 @app.get("/api/health")
 async def health_check() -> dict[str, Any]:
-    boot_id = ""
+    boot_hash = ""
     try:
-        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        raw_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        boot_hash = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:12]
     except Exception:
         pass
-    return {"ok": True, "service": "pi-console", "boot_id": boot_id}
+    return {"ok": True, "boot_id": boot_hash}
 
 
 # ---------------------------------------------------------------------------
@@ -178,11 +196,17 @@ async def health_check() -> dict[str, Any]:
 async def auth_status(request: Request) -> dict[str, Any]:
     setup_done = auth.is_setup_complete()
     user = auth.get_authenticated_user(request) if setup_done else None
+    if not user:
+        # Never expose username or 2FA configuration to unauthenticated visitors
+        return {
+            "setup_complete": setup_done,
+            "authenticated": False,
+        }
     return {
         "setup_complete": setup_done,
-        "authenticated": bool(user),
-        "username": user or auth.get_username(),
-        "two_factor_enabled": auth.is_2fa_enabled() if setup_done else False,
+        "authenticated": True,
+        "username": user,
+        "two_factor_enabled": auth.is_2fa_enabled(),
     }
 
 
@@ -231,6 +255,7 @@ async def auth_login_2fa(
     ok, method = auth.verify_second_factor(payload.code)
     if not ok:
         auth.record_failed_attempt(client_ip)
+        auth.record_challenge_failure(payload.challenge_token)
         sec_log.warning("Failed 2FA verification for user=%r from ip=%s", chal.get("u"), client_ip)
         raise HTTPException(status_code=401, detail="Invalid authenticator or recovery code")
 
@@ -293,6 +318,9 @@ async def auth_logout_all(
 ) -> dict[str, Any]:
     revoked = auth.revoke_all_sessions()
     response.delete_cookie(key=auth.COOKIE_NAME, path="/")
+    cpath = auth.get_cookie_path(request)
+    if cpath != "/":
+        response.delete_cookie(key=auth.COOKIE_NAME, path=cpath)
     return {"ok": True, "revoked": revoked}
 
 

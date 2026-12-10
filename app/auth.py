@@ -26,11 +26,13 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("PI_CONSOLE_DATA_DIR") or (BASE_DIR / "data"))
 AUTH_FILE = DATA_DIR / "auth.json"
 SESSIONS_FILE = DATA_DIR / "sessions.json"
+RATELIMIT_FILE = DATA_DIR / "ratelimit.json"
 COOKIE_NAME = "pi_console_session"
 DEFAULT_MAX_AGE = 60 * 60 * 24 * 7   # 7 days
 REMEMBER_MAX_AGE = 60 * 60 * 24 * 30  # 30 days
 PBKDF2_ITERATIONS = 310_000
 CHALLENGE_MAX_AGE = 300               # 5 minutes to complete 2FA step
+CHALLENGE_MAX_FAILS = 3               # Burn challenge after 3 wrong 2FA attempts
 
 # Rate limiting thresholds (per-IP & global)
 IP_SOFT_LIMIT = 5          # 5 failures -> 5 minute lockout
@@ -38,16 +40,16 @@ IP_SOFT_LOCK_SEC = 300
 IP_HARD_LIMIT = 10         # 10 failures -> 30 minute lockout
 IP_HARD_LOCK_SEC = 1800
 GLOBAL_WINDOW_SEC = 300
-GLOBAL_MAX_ATTEMPTS = 15   # Protects against distributed multi-IP guessing
+GLOBAL_MAX_ATTEMPTS = 20   # Protects against distributed multi-IP guessing
 
 _lock = threading.Lock()
 _ip_failures: dict[str, list[float]] = {}
 _ip_lockout_until: dict[str, float] = {}
 _global_failures: list[float] = []
-# Pending 2FA enrollment secret held in memory only until verified
 _pending_totp: dict[str, Any] = {}
-# Track used/invalidated challenge nonces so each challenge is single-use
 _used_challenges: dict[str, float] = {}
+_challenge_failures: dict[str, int] = {}
+_ratelimit_loaded = False
 
 
 def _ensure_data_dir() -> None:
@@ -172,13 +174,31 @@ def get_username() -> str:
 
 
 def get_client_ip(request: Request) -> str:
-    """Only trust X-Real-IP when arriving from local nginx reverse proxy."""
+    """Only trust proxy headers when arriving from local nginx reverse proxy."""
     peer = request.client.host if request.client else "unknown"
     if peer in ("127.0.0.1", "::1"):
-        real_ip = request.headers.get("x-real-ip")
+        real_ip = (request.headers.get("x-real-ip") or "").strip()
+        # If nginx real_ip resolved a non-loopback client IP, trust it directly
+        if real_ip and real_ip not in ("127.0.0.1", "::1"):
+            return real_ip
+        # Fallback for Tailscale Funnel/Serve when connecting via 127.0.0.1:
+        # Take the rightmost non-loopback IP appended by the local trusted proxy
+        xff = request.headers.get("x-forwarded-for") or ""
+        if xff:
+            for hop in reversed([h.strip() for h in xff.split(",") if h.strip()]):
+                if hop not in ("127.0.0.1", "::1"):
+                    return hop
         if real_ip:
-            return real_ip.strip()
+            return real_ip
     return peer
+
+
+def get_cookie_path(request: Request) -> str:
+    """Scope cookie to /console when behind /console reverse proxy so other apps on / never receive it."""
+    prefix = (request.headers.get("x-forwarded-prefix") or "").strip()
+    if prefix.startswith("/") and len(prefix) > 1:
+        return prefix.rstrip("/")
+    return "/"
 
 
 def is_https_request(request: Request | WebSocket) -> bool:
@@ -417,9 +437,64 @@ def consume_2fa_challenge(challenge_token: str, client_ip: str, mark_used: bool 
     return payload
 
 
+def _load_ratelimit_unlocked() -> None:
+    global _ratelimit_loaded
+    if _ratelimit_loaded:
+        return
+    _ratelimit_loaded = True
+    if not RATELIMIT_FILE.exists():
+        return
+    try:
+        raw = json.loads(RATELIMIT_FILE.read_text(encoding="utf-8"))
+        now = time.time()
+        for ip, until in (raw.get("lockouts") or {}).items():
+            if float(until) > now:
+                _ip_lockout_until[ip] = float(until)
+        for ip, ts_list in (raw.get("failures") or {}).items():
+            recent = [float(t) for t in ts_list if now - float(t) < IP_HARD_LOCK_SEC]
+            if recent:
+                _ip_failures[ip] = recent
+    except Exception:
+        pass
+
+
+def _save_ratelimit_unlocked() -> None:
+    now = time.time()
+    payload = {
+        "lockouts": {ip: until for ip, until in _ip_lockout_until.items() if until > now},
+        "failures": {
+            ip: [t for t in ts_list if now - t < IP_HARD_LOCK_SEC]
+            for ip, ts_list in _ip_failures.items()
+            if any(now - t < IP_HARD_LOCK_SEC for t in ts_list)
+        },
+    }
+    try:
+        _atomic_write_json(RATELIMIT_FILE, payload)
+    except Exception:
+        pass
+
+
+def record_challenge_failure(challenge_token: str) -> None:
+    """Burn a 2FA challenge after CHALLENGE_MAX_FAILS failed code attempts."""
+    try:
+        payload = _get_challenge_serializer().loads(challenge_token, max_age=CHALLENGE_MAX_AGE)
+        nonce = payload.get("n")
+        if not nonce:
+            return
+        with _lock:
+            fails = _challenge_failures.get(nonce, 0) + 1
+            _challenge_failures[nonce] = fails
+            if fails >= CHALLENGE_MAX_FAILS:
+                _used_challenges[nonce] = time.time()
+                _challenge_failures.pop(nonce, None)
+    except Exception:
+        pass
+
+
 def check_rate_limit(client_ip: str) -> None:
     now = time.time()
     with _lock:
+        _load_ratelimit_unlocked()
         lock_until = _ip_lockout_until.get(client_ip, 0.0)
         if now < lock_until:
             remaining = max(1, int(lock_until - now))
@@ -439,6 +514,7 @@ def check_rate_limit(client_ip: str) -> None:
 def record_failed_attempt(client_ip: str) -> None:
     now = time.time()
     with _lock:
+        _load_ratelimit_unlocked()
         recent = [t for t in _ip_failures.get(client_ip, []) if now - t < IP_HARD_LOCK_SEC]
         recent.append(now)
         _ip_failures[client_ip] = recent
@@ -448,12 +524,17 @@ def record_failed_attempt(client_ip: str) -> None:
             _ip_lockout_until[client_ip] = now + IP_HARD_LOCK_SEC
         elif len(recent) >= IP_SOFT_LIMIT:
             _ip_lockout_until[client_ip] = now + IP_SOFT_LOCK_SEC
+        _save_ratelimit_unlocked()
 
 
 def clear_failed_attempts(client_ip: str) -> None:
     with _lock:
+        _load_ratelimit_unlocked()
+        changed = (client_ip in _ip_failures) or (client_ip in _ip_lockout_until)
         _ip_failures.pop(client_ip, None)
         _ip_lockout_until.pop(client_ip, None)
+        if changed:
+            _save_ratelimit_unlocked()
 
 
 def create_session_cookie(
@@ -470,6 +551,7 @@ def create_session_cookie(
         sessions[sid] = {
             "username": username,
             "created_at": int(now),
+            "last_seen": int(now),
             "expires_at": int(now + max_age),
             "ip": get_client_ip(request),
             "ua": (request.headers.get("user-agent") or "")[:120],
@@ -478,6 +560,10 @@ def create_session_cookie(
 
     serializer = _get_serializer()
     token = serializer.dumps({"u": username, "sid": sid, "t": int(now)})
+    cookie_path = get_cookie_path(request)
+    # Clear any legacy root-scoped cookie when migrating to /console scope
+    if cookie_path != "/":
+        response.delete_cookie(key=COOKIE_NAME, path="/")
     response.set_cookie(
         key=COOKIE_NAME,
         value=token,
@@ -485,7 +571,7 @@ def create_session_cookie(
         httponly=True,
         secure=is_https_request(request),
         samesite="lax",
-        path="/",
+        path=cookie_path,
     )
     return sid
 
@@ -505,6 +591,9 @@ def revoke_session_from_request(request: Request, response: Response) -> None:
         except Exception:
             pass
     response.delete_cookie(key=COOKIE_NAME, path="/")
+    cookie_path = get_cookie_path(request)
+    if cookie_path != "/":
+        response.delete_cookie(key=COOKIE_NAME, path=cookie_path)
 
 
 def revoke_all_sessions() -> int:

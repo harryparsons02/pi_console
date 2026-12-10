@@ -1,3 +1,11 @@
+# Place in /etc/nginx/conf.d/pi-console-ratelimit.conf
+# limit_req_zone $binary_remote_addr zone=pi_console_login:10m rate=6r/m;
+# limit_req_status 429;
+# map $http_x_forwarded_proto $forwarded_proto {
+#     default $http_x_forwarded_proto;
+#     ""      $scheme;
+# }
+
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
@@ -5,6 +13,12 @@ server {
 
     client_max_body_size 512M;
     absolute_redirect off;
+
+    # Resolve real client IP when behind local reverse proxy (e.g. Tailscale Serve/Funnel)
+    set_real_ip_from 127.0.0.1;
+    set_real_ip_from ::1;
+    real_ip_header X-Forwarded-For;
+    real_ip_recursive on;
 
     # Redirect /console -> /console/ preserving HTTPS behind reverse proxies
     location = /console {
@@ -15,6 +29,19 @@ server {
         return 301 $redir_scheme://$http_host/console/;
     }
 
+    # Wire-speed nginx rate limiting on authentication endpoints
+    location ~ ^/console/api/auth/(login|login/2fa|setup)$ {
+        limit_req zone=pi_console_login burst=6 nodelay;
+        rewrite ^/console/(.*)$ /$1 break;
+        proxy_pass http://127.0.0.1:8090;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-Prefix /console;
+    }
+
     # SSE live telemetry stream
     location = /console/api/telemetry/stream {
         proxy_pass http://127.0.0.1:8090/api/telemetry/stream;
@@ -23,7 +50,8 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-Prefix /console;
         proxy_buffering off;
         proxy_cache off;
         proxy_read_timeout 3600s;
@@ -38,7 +66,8 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-Prefix /console;
         proxy_buffering off;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
@@ -51,7 +80,8 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-Prefix /console;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
         proxy_read_timeout 300s;

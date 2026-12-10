@@ -172,7 +172,7 @@
     $("auth-password").value = "";
     $("auth-password-confirm").value = "";
     $("auth-2fa-code").value = "";
-    $("auth-username").value = state.auth.username || "pi";
+    $("auth-username").value = isLogin ? "" : "pi";
 
     if (isLogin) {
       $("auth-subtitle").textContent = "Sign in to manage your Raspberry Pi";
@@ -189,7 +189,7 @@
       $("auth-hint").classList.remove("hidden");
       $("auth-password").setAttribute("autocomplete", "new-password");
     }
-    setTimeout(() => $("auth-password").focus(), 50);
+    setTimeout(() => (isLogin ? $("auth-username") : $("auth-password")).focus(), 50);
   }
 
   function show2FALoginStep(challengeToken) {
@@ -1513,16 +1513,44 @@
   // ---------- Pi Settings ----------
   async function loadSettings() {
     try {
-      const [data, tfa] = await Promise.all([
+      const [data, tfa, sess] = await Promise.all([
         api("api/system/settings"),
         api("api/auth/2fa/status"),
+        api("api/auth/sessions"),
       ]);
       state.settings = data;
       renderSettings(data);
       render2FAStatus(tfa);
+      renderActiveSessions(sess?.sessions || []);
     } catch (err) {
       toast(`Settings error: ${err.message}`, "err");
     }
+  }
+
+  function renderActiveSessions(sessions) {
+    $("sessions-count").textContent = String(sessions.length);
+    const list = $("active-sessions-list");
+    if (!sessions.length) {
+      list.textContent = "No active sessions.";
+      return;
+    }
+    list.innerHTML = sessions
+      .map((s) => {
+        const ua = (s.ua || "Unknown browser").includes("iPhone")
+          ? "iPhone Safari"
+          : (s.ua || "").includes("Chrome")
+          ? "Chrome"
+          : (s.ua || "").includes("Safari")
+          ? "Safari"
+          : (s.ua || "").includes("Firefox")
+          ? "Firefox"
+          : "Browser";
+        return `<div style="display:flex;justify-content:space-between;gap:8px;padding:3px 0;border-bottom:1px solid var(--border)">
+          <span><strong>${esc(s.ip || "unknown")}</strong> • ${esc(ua)}</span>
+          <span class="mono-cell">${esc(fmtRelativeTime(s.created_at))}</span>
+        </div>`;
+      })
+      .join("");
   }
 
   function render2FAStatus(tfa) {
